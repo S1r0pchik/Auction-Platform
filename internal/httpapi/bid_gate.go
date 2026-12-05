@@ -4,7 +4,6 @@ import (
 	"net/http"
 	"sync"
 
-	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 )
 
@@ -50,9 +49,8 @@ func (g *BidGate) snapshot() map[string]any {
 
 func (g *BidGate) middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		id, err := uuid.Parse(chi.URLParam(r, "id"))
-		if err != nil {
-			writeProblem(w, r, 400, "invalid_id", map[string]string{"id": "must be a UUID"}, nil)
+		id, ok := pathID(w, r)
+		if !ok {
 			return
 		}
 		release, ok := g.acquire(id)

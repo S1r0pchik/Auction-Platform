@@ -36,7 +36,7 @@ func (a *API) register(w http.ResponseWriter, r *http.Request) {
 		fail(w, r, err)
 		return
 	}
-	respond(w, 201, user)
+	respond(w, http.StatusCreated, user)
 }
 
 func (a *API) login(w http.ResponseWriter, r *http.Request) {
@@ -51,16 +51,16 @@ func (a *API) login(w http.ResponseWriter, r *http.Request) {
 		fail(w, r, err)
 		return
 	}
-	respond(w, 200, session)
+	respond(w, http.StatusOK, session)
 }
 
 func (a *API) user(w http.ResponseWriter, r *http.Request) (uuid.UUID, bool) {
-	h := r.Header.Get("Authorization")
-	if !strings.HasPrefix(h, "Bearer ") {
-		writeError(w, r, 401, "invalid_credentials")
+	token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+	if !ok {
+		writeError(w, r, http.StatusUnauthorized, "invalid_credentials")
 		return uuid.Nil, false
 	}
-	id, err := a.Auth.Authenticate(r.Context(), strings.TrimPrefix(h, "Bearer "))
+	id, err := a.Auth.Authenticate(r.Context(), token)
 	if err != nil {
 		fail(w, r, err)
 		return uuid.Nil, false
@@ -71,12 +71,12 @@ func (a *API) user(w http.ResponseWriter, r *http.Request) (uuid.UUID, bool) {
 func (a *API) logout(w http.ResponseWriter, r *http.Request) {
 	r, cancel := timeout(r)
 	defer cancel()
-	h := r.Header.Get("Authorization")
-	if !strings.HasPrefix(h, "Bearer ") {
-		writeError(w, r, 401, "invalid_credentials")
+	token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+	if !ok {
+		writeError(w, r, http.StatusUnauthorized, "invalid_credentials")
 		return
 	}
-	if err := a.Auth.Logout(r.Context(), strings.TrimPrefix(h, "Bearer ")); err != nil {
+	if err := a.Auth.Logout(r.Context(), token); err != nil {
 		fail(w, r, err)
 		return
 	}

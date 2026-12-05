@@ -23,13 +23,13 @@ func (a *API) create(w http.ResponseWriter, r *http.Request) {
 	if !decode(w, r, &in) {
 		return
 	}
-	v, err := a.Auctions.Create(r.Context(), user, in)
+	created, err := a.Auctions.Create(r.Context(), user, in)
 	if err != nil {
 		fail(w, r, err)
 		return
 	}
-	w.Header().Set("Location", "/api/v1/auctions/"+v.ID.String())
-	respond(w, 201, v)
+	w.Header().Set("Location", "/api/v1/auctions/"+created.ID.String())
+	respond(w, http.StatusCreated, created)
 }
 
 func (a *API) get(w http.ResponseWriter, r *http.Request) {
@@ -39,12 +39,12 @@ func (a *API) get(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	v, err := a.Auctions.Get(r.Context(), id)
+	item, err := a.Auctions.Get(r.Context(), id)
 	if err != nil {
 		fail(w, r, err)
 		return
 	}
-	respond(w, 200, v)
+	respond(w, http.StatusOK, item)
 }
 
 func (a *API) bid(w http.ResponseWriter, r *http.Request) {
@@ -64,30 +64,30 @@ func (a *API) bid(w http.ResponseWriter, r *http.Request) {
 	if !decode(w, r, &in) {
 		return
 	}
-	v, replay, err := a.Auctions.PlaceBid(r.Context(), id, user, in.Amount, r.Header.Get("Idempotency-Key"))
+	bid, replayed, err := a.Auctions.PlaceBid(r.Context(), id, user, in.Amount, r.Header.Get("Idempotency-Key"))
 	if err != nil {
 		fail(w, r, err)
 		return
 	}
-	status := 201
-	if replay {
-		status = 200
+	status := http.StatusCreated
+	if replayed {
+		status = http.StatusOK
 		w.Header().Set("Idempotency-Replayed", "true")
 	}
-	respond(w, status, v)
+	respond(w, status, bid)
 }
 
-func limit(w http.ResponseWriter, r *http.Request) (int, bool) {
-	n := 50
-	if v := r.URL.Query().Get("limit"); v != "" {
-		var err error
-		n, err = strconv.Atoi(v)
-		if err != nil || n < 1 || n > 100 {
-			writeProblem(w, r, 400, "invalid_limit", map[string]string{"limit": "must be an integer between 1 and 100"}, nil)
-			return 0, false
-		}
+func pageLimit(w http.ResponseWriter, r *http.Request) (int, bool) {
+	raw := r.URL.Query().Get("limit")
+	if raw == "" {
+		return 50, true
 	}
-	return n, true
+	limit, err := strconv.Atoi(raw)
+	if err != nil || limit < 1 || limit > 100 {
+		writeProblem(w, r, http.StatusBadRequest, "invalid_limit", map[string]string{"limit": "must be an integer between 1 and 100"}, nil)
+		return 0, false
+	}
+	return limit, true
 }
 
 type cursor struct {
@@ -98,7 +98,7 @@ type cursor struct {
 func (a *API) list(w http.ResponseWriter, r *http.Request) {
 	r, cancel := timeout(r)
 	defer cancel()
-	n, ok := limit(w, r)
+	limit, ok := pageLimit(w, r)
 	if !ok {
 		return
 	}
@@ -111,15 +111,15 @@ func (a *API) list(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	items, err := a.Auctions.List(r.Context(), c.At, c.ID, n+1)
+	items, err := a.Auctions.List(r.Context(), c.At, c.ID, limit+1)
 	if err != nil {
 		fail(w, r, err)
 		return
 	}
 	next := ""
-	if len(items) > n {
-		items = items[:n]
-		last := items[n-1]
+	if len(items) > limit {
+		items = items[:limit]
+		last := items[limit-1]
 		data, _ := json.Marshal(cursor{At: last.CreatedAt, ID: last.ID})
 		next = base64.RawURLEncoding.EncodeToString(data)
 	}
@@ -133,7 +133,7 @@ func (a *API) bids(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	n, ok := limit(w, r)
+	limit, ok := pageLimit(w, r)
 	if !ok {
 		return
 	}
@@ -146,16 +146,16 @@ func (a *API) bids(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	items, err := a.Auctions.Bids(r.Context(), id, after, n+1)
+	items, err := a.Auctions.Bids(r.Context(), id, after, limit+1)
 	if err != nil {
 		fail(w, r, err)
 		return
 	}
 	var next *int64
-	if len(items) > n {
-		items = items[:n]
-		v := items[n-1].AuctionVersion
-		next = &v
+	if len(items) > limit {
+		items = items[:limit]
+		lastVersion := items[limit-1].AuctionVersion
+		next = &lastVersion
 	}
 	respond(w, 200, map[string]any{"items": items, "next_after_version": next})
 }

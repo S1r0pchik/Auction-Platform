@@ -1,100 +1,66 @@
 # Auction Platform
 
-A Go backend for timed auctions. Users can create an auction, place bids, and get
-live updates over WebSocket. This is a learning project focused on database
-transactions, concurrent requests, and event delivery.
+Учебный проект на Go. Через API можно выставить лот, сделать ставку и следить
+за ценой по WebSocket. В проекте я разбираюсь, как обрабатывать одновременные
+ставки и отправлять обновления через Kafka.
 
-The stack is Go, PostgreSQL, and Kafka. There are no payments or money transfers.
+## Как запустить
 
-## Run it
-
-You need Docker with Compose and a running Docker Engine.
+Запусти Docker и выполни команду в папке проекта.
 
 ```sh
 docker compose up --build -d
 ```
 
-The API runs at `http://localhost:8080`. Database migrations and the Kafka topic
-are set up automatically. The ports are only open on localhost.
+API доступен по адресу `http://localhost:8080`. Compose сам применит миграции
+и создаст топик Kafka. По пути `/health/ready` можно проверить, отвечает ли база,
+а по `/status` — посмотреть, есть ли события, которые ещё ждут отправки.
+Примеры запросов есть в [описании API](docs/api.md).
 
-- `GET /health/ready` checks the database connection.
-- `GET /status` shows the state of the event queue and background workers.
-- [API guide](docs/api.md) lists the requests and examples.
-
-To watch the logs:
-
-```sh
-docker compose logs -f api publisher lifecycle
-```
-
-To try the main flow in PowerShell:
+Попробовать сделать ставку можно из PowerShell.
 
 ```powershell
 ./scripts/demo.ps1
 ```
 
-The script creates two users, an auction, and a bid. It then repeats the bid
-request and checks that the API returns the same bid. The demo data stays in the database.
+Скрипт создаёт двух пользователей и аукцион, делает ставку и повторяет запрос.
+В обоих ответах должен быть один и тот же ID ставки. Данные демо остаются в базе.
 
-To stop the services and keep the data:
+Логи можно посмотреть командой `docker compose logs -f api publisher lifecycle`.
+Команда `docker compose down` остановит сервисы и сохранит данные.
 
-```sh
-docker compose down
-```
+## Тесты
 
-## How it works
-
-The application runs as three processes:
-
-- `api` handles HTTP requests and sends WebSocket updates.
-- `publisher` sends saved events from PostgreSQL to Kafka.
-- `lifecycle` starts and closes auctions when their time comes.
-
-Bids on the same auction use a PostgreSQL row lock. Each bid is checked against
-the latest price and the current time after getting the lock. A request key lets
-the client retry a bid without creating it twice.
-
-A bid and its event are saved in the same transaction. The event waits in an
-outbox table until the publisher sends it to Kafka. Events can arrive more than
-once, so WebSocket subscriptions ignore versions they have already received.
-
-## Tests
-
-Run the full test suite with PostgreSQL, Kafka, and the Go race detector:
+Полный набор тестов запускается в Docker с PostgreSQL, Kafka и проверкой
+гонок данных.
 
 ```sh
 docker compose run --rm tests
 ```
 
-The tests cover concurrent bids, repeated requests, auction deadlines, failed
-event delivery, login, and WebSocket updates. Database tests use separate schemas
-and remove them when finished.
-
-For a quick local check, use the Go version in [go.mod](go.mod):
+Для быстрой проверки без Docker подойдёт версия Go из [go.mod](go.mod).
 
 ```sh
 go test ./...
 go vet ./...
 ```
 
-Database and Kafka tests are skipped unless `TEST_DATABASE_URL` and
-`KAFKA_TEST_BROKERS` are set. The Docker command sets both for you.
+Для тестов с PostgreSQL и Kafka нужны переменные `TEST_DATABASE_URL` и
+`KAFKA_TEST_BROKERS`. Без них Go пропустит тесты, которым нужны эти сервисы.
+Compose задаёт обе переменные сам.
 
-## Run Go locally
+## Запуск через Go
 
-Start just PostgreSQL and Kafka:
-
-```sh
-docker compose up -d postgres kafka kafka-init
-```
-
-If the app is already running in Docker, stop its processes first:
+Если приложение уже работает в Docker, останови его командой
+`docker compose stop api publisher lifecycle`. Запусти PostgreSQL и Kafka,
+затем создай топик.
 
 ```sh
-docker compose stop api publisher lifecycle
+docker compose up -d --wait postgres kafka
+docker compose run --rm kafka-init
 ```
 
-Set these variables in PowerShell, then apply migrations:
+Задай переменные в PowerShell и примени миграции.
 
 ```powershell
 $env:DATABASE_URL = 'postgres://auction:auction@localhost:5432/auction?sslmode=disable'
@@ -102,7 +68,8 @@ $env:KAFKA_BROKERS = 'localhost:9092'
 go run ./cmd/auction migrate
 ```
 
-Run each command below in a separate terminal with the same variables:
+Открой три окна PowerShell и задай те же две переменные в каждом.
+Запусти по одной команде в каждом окне.
 
 ```sh
 go run ./cmd/auction api
@@ -110,18 +77,34 @@ go run ./cmd/auction publisher
 go run ./cmd/auction lifecycle
 ```
 
-Other settings are listed in [.env.example](.env.example).
-The app reads environment variables; it does not load `.env` files itself.
+Остальные настройки есть в [.env.example](.env.example). При запуске через Go
+задавай их в терминале. Приложение само файл `.env` не читает.
 
-## Limits
+## Как проходит ставка
 
-This setup uses one API instance and one Kafka broker. WebSocket updates can be
-missed, so clients should fetch the current auction after reconnecting. A Kafka
-outage delays updates, but the REST API can still accept bids while the database is available.
+API блокирует строку аукциона в PostgreSQL, а затем проверяет текущую цену и
+время окончания. Так две ставки на один лот не обрабатываются одновременно.
+Если повторить запрос с той же суммой и тем же `Idempotency-Key`, API вернёт
+уже сохранённую ставку.
 
-There is no auction editing, cancellation, password reset, or payment flow.
-The Docker settings and database credentials are for local development.
+Ставка и событие сохраняются в одной транзакции. Процесс `publisher` забирает
+событие из таблицы outbox и отправляет его в Kafka. API читает событие из Kafka
+и отправляет обновление по WebSocket. Если соединение уже получило эту версию
+аукциона, API пропустит её. Процесс `lifecycle` открывает и закрывает аукционы
+по расписанию.
 
-More detailed notes: [design](docs/decisions.md),
-[operations](docs/operations.md), [migrations](docs/migrations.md),
-and [local load tests](docs/performance.md).
+## Ограничения
+
+В Compose работает один экземпляр API и один брокер Kafka. Это конфигурация
+для локальной разработки. Если Kafka недоступна, ставки всё равно можно
+делать, пока работает PostgreSQL. После переподключения к WebSocket стоит
+заново запросить аукцион через API, чтобы получить текущую цену.
+
+В приложении нет оплаты, редактирования и отмены аукционов и сброса пароля.
+
+## Документация
+
+- [Решения по архитектуре](docs/decisions.md)
+- [Запуск и диагностика](docs/operations.md)
+- [Миграции базы данных](docs/migrations.md)
+- [Нагрузочные тесты](docs/performance.md)

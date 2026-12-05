@@ -118,8 +118,10 @@ func scanBid(row pgx.Row) (Bid, error) {
 const bidColumns = `id,auction_id,bidder_id,amount,accepted_at,auction_version`
 
 // Lock the auction before checking retries or accepting a new bid.
-func (s *Store) PlaceBid(ctx context.Context, id, bidder uuid.UUID, amount int64, key string) (Bid, bool, error) {
-	if len(key) < 1 || len(key) > 128 || strings.TrimSpace(key) != key || strings.IndexFunc(key, func(r rune) bool { return r < 32 || r > 126 }) >= 0 {
+func (s *Store) PlaceBid(ctx context.Context, auctionID, bidderID uuid.UUID, amount int64, key string) (Bid, bool, error) {
+	if len(key) < 1 || len(key) > 128 || strings.TrimSpace(key) != key || strings.ContainsFunc(key, func(r rune) bool {
+		return r < ' ' || r > '~'
+	}) {
 		return Bid{}, false, validation.Field(ErrInvalid, "Idempotency-Key", "must contain 1 to 128 ASCII characters without leading or trailing whitespace")
 	}
 	tx, err := s.DB.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
@@ -130,16 +132,18 @@ func (s *Store) PlaceBid(ctx context.Context, id, bidder uuid.UUID, amount int64
 	if _, err = tx.Exec(ctx, `SET LOCAL lock_timeout = '500ms'`); err != nil {
 		return Bid{}, false, err
 	}
-	a, err := scanAuction(tx.QueryRow(ctx, `SELECT `+columns+` FROM auctions a WHERE a.id=$1 FOR UPDATE OF a`, id))
+	lockedAuction, err := scanAuction(tx.QueryRow(ctx, `SELECT `+columns+` FROM auctions a WHERE a.id=$1 FOR UPDATE OF a`, auctionID))
 	if err != nil {
 		return Bid{}, false, err
 	}
-	old, err := scanBid(tx.QueryRow(ctx, `SELECT `+bidColumns+` FROM bids WHERE auction_id=$1 AND bidder_id=$2 AND idempotency_key=$3`, id, bidder, key))
+	existingBid, err := scanBid(tx.QueryRow(ctx, `SELECT `+bidColumns+`
+		FROM bids
+		WHERE auction_id=$1 AND bidder_id=$2 AND idempotency_key=$3`, auctionID, bidderID, key))
 	if err == nil {
-		if old.Amount != amount {
+		if existingBid.Amount != amount {
 			return Bid{}, false, ErrIdempotency
 		}
-		return old, true, nil
+		return existingBid, true, nil
 	}
 	if !errors.Is(err, pgx.ErrNoRows) {
 		return Bid{}, false, err
@@ -148,29 +152,37 @@ func (s *Store) PlaceBid(ctx context.Context, id, bidder uuid.UUID, amount int64
 	if err = tx.QueryRow(ctx, `SELECT clock_timestamp()`).Scan(&now); err != nil {
 		return Bid{}, false, err
 	}
-	if err = ValidateBid(a, bidder, amount, now); err != nil {
+	if err := ValidateBid(lockedAuction, bidderID, amount, now); err != nil {
 		return Bid{}, false, err
 	}
-	b := Bid{ID: uuid.New(), AuctionID: id, BidderID: bidder, Amount: amount, AcceptedAt: now, AuctionVersion: a.Version + 1}
+	bid := Bid{
+		ID:             uuid.New(),
+		AuctionID:      auctionID,
+		BidderID:       bidderID,
+		Amount:         amount,
+		AcceptedAt:     now,
+		AuctionVersion: lockedAuction.Version + 1,
+	}
 	_, err = tx.Exec(ctx, `INSERT INTO bids(id, auction_id, bidder_id, amount, accepted_at, auction_version, idempotency_key)
-	VALUES($1, $2, $3, $4, $5, $6, $7)`, b.ID, id, bidder, amount, now, b.AuctionVersion, key)
+	VALUES($1, $2, $3, $4, $5, $6, $7)`, bid.ID, bid.AuctionID, bid.BidderID, bid.Amount, bid.AcceptedAt, bid.AuctionVersion, key)
 	if err != nil {
 		return Bid{}, false, err
 	}
-	_, err = tx.Exec(ctx, `UPDATE auctions SET current_price=$2,last_bid_id=$3,version=$4,status='active' WHERE id=$1`, id, amount, b.ID, b.AuctionVersion)
+	_, err = tx.Exec(ctx, `UPDATE auctions
+		SET current_price=$2, last_bid_id=$3, version=$4, status='active'
+		WHERE id=$1`, auctionID, bid.Amount, bid.ID, bid.AuctionVersion)
 	if err != nil {
 		return Bid{}, false, err
 	}
-	a.CurrentPrice = amount
-	a.LastBidID = &b.ID
-	a.LeaderID = &bidder
-	a.Version = b.AuctionVersion
-	a.Status = "active"
-	if err = recordEvent(ctx, tx, "bid.placed", a, &b); err != nil {
+	lockedAuction.CurrentPrice = bid.Amount
+	lockedAuction.LastBidID = &bid.ID
+	lockedAuction.LeaderID = &bidderID
+	lockedAuction.Version = bid.AuctionVersion
+	lockedAuction.Status = "active"
+	if err := recordEvent(ctx, tx, "bid.placed", lockedAuction, &bid); err != nil {
 		return Bid{}, false, err
 	}
-	err = tx.Commit(ctx)
-	return b, false, err
+	return bid, false, tx.Commit(ctx)
 }
 
 func (s *Store) Bids(ctx context.Context, id uuid.UUID, after int64, limit int) ([]Bid, error) {
